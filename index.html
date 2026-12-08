@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>기지 배선도 GPS & 선로전환기 위치 안내</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <style>
+        body { margin: 0; padding: 0; font-family: 'Malgun Gothic', sans-serif; background: #1a1a1a; overflow: hidden; }
+        #map { width: 100vw; height: 100vh; background: #ffffff; }
+        
+        /* 상단 검색 및 상태 패널 */
+        #top-panel {
+            position: absolute;
+            top: 10px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 1000;
+            width: 92%;
+            max-width: 480px;
+            background: rgba(255, 255, 255, 0.95);
+            padding: 12px;
+            border-radius: 12px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.25);
+        }
+        .search-row { display: flex; gap: 6px; margin-bottom: 8px; }
+        input[type="text"] {
+            flex: 1;
+            padding: 10px;
+            border: 1px solid #ccc;
+            border-radius: 8px;
+            font-size: 16px;
+            text-transform: uppercase;
+        }
+        button {
+            padding: 10px 14px;
+            border: none;
+            border-radius: 8px;
+            font-weight: bold;
+            cursor: pointer;
+            font-size: 14px;
+        }
+        .btn-primary { background: #0056b3; color: white; }
+        .btn-gps { background: #28a745; color: white; }
+        .btn-edit { background: #6c757d; color: white; }
+        .btn-edit.active { background: #dc3545; }
+
+        #status-bar {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            font-size: 12px;
+            color: #444;
+        }
+        #gps-status { font-weight: bold; color: #d9534f; }
+        #edit-guide {
+            display: none;
+            margin-top: 6px;
+            padding: 6px;
+            background: #fff3cd;
+            color: #856404;
+            border-radius: 6px;
+            font-size: 12px;
+            text-align: center;
+        }
+
+        /* 펄스 애니메이션 (현재 GPS 위치 & 타겟 강조) */
+        .pulse-target {
+            width: 24px; height: 24px;
+            border-radius: 50%;
+            background: rgba(255, 0, 0, 0.4);
+            border: 3px solid #ff0000;
+            box-shadow: 0 0 12px #ff0000;
+            animation: pulse 1.5s infinite;
+        }
+        .pulse-gps {
+            width: 18px; height: 18px;
+            border-radius: 50%;
+            background: #007bff;
+            border: 3px solid #ffffff;
+            box-shadow: 0 0 10px rgba(0, 123, 255, 0.9);
+        }
+        @keyframes pulse {
+            0% { transform: scale(0.9); opacity: 1; }
+            70% { transform: scale(1.6); opacity: 0.3; }
+            100% { transform: scale(0.9); opacity: 1; }
+        }
+    </style>
+</head>
+<body>
+
+<div id="top-panel">
+    <div class="search-row">
+        <input type="text" id="target-input" placeholder="번호 입력 (예: 101A, 116A, 158)" onkeyup="if(event.key==='Enter') searchPoint()">
+        <button class="btn-primary" onclick="searchPoint()">찾기</button>
+    </div>
+    <div id="status-bar">
+        <span id="gps-status">GPS 수신 대기 중...</span>
+        <div>
+            <button class="btn-gps" onclick="moveToMyGps()">내 위치</button>
+            <button id="toggle-edit-btn" class="btn-edit" onclick="toggleEditMode()">번호 등록</button>
+        </div>
+    </div>
+    <div id="edit-guide">지도 위의 타원(선로전환기)을 터치하여 번호와 좌표를 등록하세요.</div>
+</div>
+
+<div id="map"></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+    // ==========================================
+    // 1. 도면 이미지 설정 (해상도 비율에 맞춤)
+    // ==========================================
+    const IMG_WIDTH = 4000;  // 도면 논리 너비
+    const IMG_HEIGHT = 1656; // 도면 논리 높이 (원본 비율 유지)
+    const IMAGE_URL = 'depot.png'; // 같은 폴더에 있는 배선도 파일명
+
+    // Leaflet 단순 직교 좌표계(CRS.Simple) 설정
+    const map = L.map('map', {
+        crs: L.CRS.Simple,
+        minZoom: -2,
+        maxZoom: 3,
+        zoomControl: false
+    });
+
+    // 이미지 경계 설정: [Y(위쪽이 높음), X(오른쪽이 높음)]
+    const bounds = [[0, 0], [IMG_HEIGHT, IMG_WIDTH]];
+    L.imageOverlay(IMAGE_URL, bounds).addTo(map);
+    map.fitBounds(bounds);
+
+    // ==========================================
+    // 2. GPS <-> 도면 픽셀 좌표 변환 설정 (현장 보정용)
+    // ==========================================
+    // 실제 기지의 기준점 2곳(좌측 하단 부근, 우측 상단 부근)의 위경도와 도면 X,Y를 입력하면 자동 비례 매핑됩니다.
+    // ※ 아래 위경도는 예시값(동부간선수로 인접 기지 기준)이므로 현장에서 2곳만 실측해 수정하시면 정확히 일치합니다.
+    const CALIBRATION = {
+        p1: { lat: 37.651000, lng: 127.051000, x: 300,  y: 650 },  // 기준점 1 (예: 좌측 인상선 부근)
+        p2: { lat: 37.656500, lng: 127.064000, x: 3500, y: 1450 }  // 기준점 2 (예: 우측 시운전선/거취고 부근)
+    };
+
+    function gpsToMapXY(lat, lng) {
+        const latRatio = (lat - CALIBRATION.p1.lat) / (CALIBRATION.p2.lat - CALIBRATION.p1.lat);
+        const lngRatio = (lng - CALIBRATION.p1.lng) / (CALIBRATION.p2.lng - CALIBRATION.p1.lng);
+        const x = CALIBRATION.p1.x + lngRatio * (CALIBRATION.p2.x - CALIBRATION.p1.x);
+        const y = CALIBRATION.p1.y + latRatio * (CALIBRATION.p2.y - CALIBRATION.p1.y);
+        return [y, x]; // Leaflet은 [Lat(Y), Lng(X)] 순서
+    }
+
+    // ==========================================
+    // 3. 도면 내 타원 번호 좌표 데이터베이스 (샘플 + 로컬저장소 연동)
+    // ==========================================
+    // 초기 주요 분기기 샘플 좌표 (Y: 아래에서 위로, X: 왼쪽에서 오른쪽)
+    const DEFAULT_POINTS = {
+        "101A": [735, 32],
+        "102":  [706, 152],
+        "103A": [706, 265],
+        "104B": [692, 435],
+        "105":  [736, 480],
+        "107":  [736, 765],
+        "108":  [736, 938],
+        "109":  [765, 1068],
+        "111":  [765, 1148],
+        "112":  [808, 1148],
+        "113":  [782, 1222],
+        "115":  [795, 1302],
+        "116A": [765, 1295],
+        "118":  [862, 1305],
+        "120":  [672, 1380],
+        "123":  [692, 1390],
+        "126":  [815, 1410],
+        "127":  [930, 1425],
+        "137":  [995, 1545],
+        "147B": [455, 1765],
+        "158":  [1145, 2005],
+        "167A": [1395, 2810],
+        "168":  [1395, 2945],
+        "170B": [1435, 3260]
+    };
+
+    // 브라우저 로컬 저장소에서 사용자가 추가/수정한 데이터 불러오기
+    let pointDB = JSON.parse(localStorage.getItem('yard_point_db')) || DEFAULT_POINTS;
+
+    let targetMarker = null;
+    let gpsMarker = null;
+    let currentGpsXY = null;
+    let isEditMode = false;
+
+    // ==========================================
+    // 4. 번호 검색 및 위치 표시 기능
+    // ==========================================
+    function searchPoint() {
+        const input = document.getElementById('target-input').value.trim().toUpperCase();
+        if (!input) return;
+
+        if (pointDB[input]) {
+            const coords = pointDB[input];
+            showTargetMarker(input, coords);
+        } else {
+            alert(`'${input}' 번호가 등록되어 있지 않습니다.\n[번호 등록] 버튼을 누른 뒤 도면의 해당 타원을 터치해 등록할 수 있습니다.`);
+        }
+    }
+
+    function showTargetMarker(label, coords) {
+        if (targetMarker) map.removeLayer(targetMarker);
+
+        const targetIcon = L.divIcon({
+            className: 'custom-div-icon',
+            html: `<div class="pulse-target"></div>`,
+            iconSize: [24, 24],
+            iconAnchor: [12, 12]
+        });
+
+        targetMarker = L.marker(coords, { icon: targetIcon }).addTo(map)
+            .bindPopup(`<b>지정 위치: [ ${label} ]</b>`).openPopup();
+
+        // 해당 위치로 부드럽게 확대 이동
+        map.flyTo(coords, 1.5, { duration: 0.8 });
+    }
+
+    // ==========================================
+    // 5. 도면 터치로 타원 번호 직접 등록/수정 모드
+    // ==========================================
+    function toggleEditMode() {
+        isEditMode = !isEditMode;
+        const btn = document.getElementById('toggle-edit-btn');
+        const guide = document.getElementById('edit-guide');
+        if (isEditMode) {
+            btn.classList.add('active');
+            btn.textContent = '등록 종료';
+            guide.style.display = 'block';
+        } else {
+            btn.classList.remove('active');
+            btn.textContent = '번호 등록';
+            guide.style.display = 'none';
+        }
+    }
+
+    map.on('click', function(e) {
+        if (!isEditMode) return;
+        const y = Math.round(e.latlng.lat);
+        const x = Math.round(e.latlng.lng);
+
+        const num = prompt(`선택한 좌표 (X:${x}, Y:${y})에 등록할 타원 안의 숫자를 입력하세요:\n(예: 116A, 152)`);
+        if (num && num.trim() !== "") {
+            const cleanNum = num.trim().toUpperCase();
+            pointDB[cleanNum] = [y, x];
+            localStorage.setItem('yard_point_db', JSON.stringify(pointDB));
+            showTargetMarker(cleanNum, [y, x]);
+            alert(`[${cleanNum}] 위치가 저장되었습니다.`);
+        }
+    });
+
+    // ==========================================
+    // 6. 실시간 스마트폰 GPS 수신 및 도면 위 표시
+    // ==========================================
+    const gpsStatusEl = document.getElementById('gps-status');
+
+    if ("geolocation" in navigator) {
+        navigator.geolocation.watchPosition(
+            (pos) => {
+                const lat = pos.coords.latitude;
+                const lng = pos.coords.longitude;
+                const acc = Math.round(pos.coords.accuracy);
+
+                gpsStatusEl.textContent = `GPS 수신 양호 (오차 ±${acc}m)`;
+                gpsStatusEl.style.color = '#28a745';
+
+                currentGpsXY = gpsToMapXY(lat, lng);
+
+                const gpsIcon = L.divIcon({
+                    className: 'custom-gps-icon',
+                    html: `<div class="pulse-gps"></div>`,
+                    iconSize: [18, 18],
+                    iconAnchor: [9, 9]
+                });
+
+                if (!gpsMarker) {
+                    gpsMarker = L.marker(currentGpsXY, { icon: gpsIcon }).addTo(map)
+                        .bindPopup("현재 내 위치");
+                } else {
+                    gpsMarker.setLatLng(currentGpsXY);
+                }
+            },
+            (err) => {
+                gpsStatusEl.textContent = "GPS 신호 없음 (실외 또는 권한 확인)";
+                gpsStatusEl.style.color = '#dc3545';
+            },
+            { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 }
+        );
+    }
+
+    function moveToMyGps() {
+        if (!currentGpsXY) {
+            alert("아직 GPS 위치가 수신되지 않았습니다.");
+            return;
+        }
+        // 도면 영역 밖(현장이 아닌 곳에서 테스트 중)일 경우 안내
+        if (currentGpsXY[0] < 0 || currentGpsXY[0] > IMG_HEIGHT || currentGpsXY[1] < 0 || currentGpsXY[1] > IMG_WIDTH) {
+            alert("현재 실제 GPS 위치가 기지 도면 영역 밖에 있습니다.\n(현장 적용 시 코드의 CALIBRATION 기준점 위경도를 실제 기지 좌표로 수정하세요.)");
+        }
+        map.flyTo(currentGpsXY, 1.5);
+        if (gpsMarker) gpsMarker.openPopup();
+    }
+</script>
+</body>
+</html>
