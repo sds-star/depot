@@ -8,7 +8,67 @@
     <style>
         body { margin: 0; padding: 0; font-family: 'Malgun Gothic', sans-serif; background: #1a1a1a; overflow: hidden; }
         #map { width: 100vw; height: 100vh; background: #ffffff; }
-        
+
+        /* 비밀번호 잠금 오버레이 화면 */
+        #auth-overlay {
+            position: fixed;
+            inset: 0;
+            z-index: 9999;
+            background: #121822;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+        }
+        .auth-box {
+            background: #ffffff;
+            width: 100%;
+            max-width: 340px;
+            padding: 24px 20px;
+            border-radius: 14px;
+            box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+            text-align: center;
+        }
+        .auth-box h2 { margin: 0 0 8px; font-size: 18px; color: #222; }
+        .auth-box p { margin: 0 0 16px; font-size: 13px; color: #666; }
+        .auth-box input {
+            width: 100%;
+            box-sizing: border-box;
+            padding: 12px;
+            font-size: 18px;
+            text-align: center;
+            letter-spacing: 3px;
+            border: 1px solid #ccc;
+            border-radius: 8px;
+            margin-bottom: 12px;
+        }
+        .auth-box input:disabled {
+            background: #f0f0f0;
+            color: #888;
+        }
+        .auth-box button {
+            width: 100%;
+            padding: 12px;
+            background: #0056b3;
+            color: #fff;
+            border: none;
+            border-radius: 8px;
+            font-size: 15px;
+            font-weight: bold;
+            cursor: pointer;
+        }
+        .auth-box button:disabled {
+            background: #999;
+            cursor: not-allowed;
+        }
+        #auth-error {
+            margin-top: 10px;
+            font-size: 13px;
+            color: #dc3545;
+            min-height: 18px;
+            font-weight: bold;
+        }
+
         /* 상단 검색 및 상태 패널 */
         #top-panel {
             position: absolute;
@@ -24,7 +84,7 @@
             box-shadow: 0 4px 15px rgba(0,0,0,0.25);
         }
         .search-row { display: flex; gap: 6px; margin-bottom: 8px; }
-        input[type="text"] {
+        .search-row input[type="text"] {
             flex: 1;
             padding: 10px;
             border: 1px solid #ccc;
@@ -89,6 +149,17 @@
 </head>
 <body>
 
+<!-- 비밀번호 잠금 화면 -->
+<div id="auth-overlay">
+    <div class="auth-box">
+        <h2>기지 배선도 접근 인증</h2>
+        <p>허용된 사용자 비밀번호를 입력하세요.</p>
+        <input type="password" id="passcode-input" placeholder="비밀번호 입력" onkeyup="if(event.key==='Enter') checkPasscode()">
+        <button id="auth-submit-btn" onclick="checkPasscode()">확인</button>
+        <div id="auth-error"></div>
+    </div>
+</div>
+
 <div id="top-panel">
     <div class="search-row">
         <input type="text" id="target-input" placeholder="번호 입력 (예: 101A/B->101, 115, 133)" onkeyup="if(event.key==='Enter') searchPoint()">
@@ -101,7 +172,7 @@
             <button id="toggle-edit-btn" class="btn-edit" onclick="toggleEditMode()">번호 등록</button>
         </div>
     </div>
-    <div id="edit-guide">지도 위의 타원(선로전환기)을 터치하여 번호와 좌표를 등록하세요.</div>
+    <div id="edit-guide">등록할 위치를 지도 위에 터치하여 번호와 좌표를 등록하세요.</div>
 </div>
 
 <div id="map"></div>
@@ -109,30 +180,137 @@
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
     // ==========================================
-    // 1. 도면 이미지 설정 (해상도 비율에 맞춤)
+    // 0. 비밀번호 해시 및 잠금 타이머 설정
     // ==========================================
-    const IMG_WIDTH = 4000;  // 도면 논리 너비
-    const IMG_HEIGHT = 1656; // 도면 논리 높이 (원본 비율 유지)
-    const IMAGE_URL = 'depot.png'; // 같은 폴더에 있는 배선도 파일명
+    async function sha256Hex(text) {
+        const enc = new TextEncoder();
+        const buf = await crypto.subtle.digest("SHA-256", enc.encode(text));
+        return Array.from(new Uint8Array(buf))
+            .map(b => b.toString(16).padStart(2, "0"))
+            .join("");
+    }
 
-    // Leaflet 단순 직교 좌표계(CRS.Simple) 설정
-    const map = L.map('map', {
+    const EXPECTED_HASH = "FAF96BB000F9426C5219DE80BFF569524B8E8E3F650D2389A855B17224D1AECC";
+
+    const MAX_ATTEMPTS = 5; // 허용 오답 횟수
+    const LOCK_SECONDS = 30; // 잠금 유지 시간(초)
+
+    let failCount = Number(sessionStorage.getItem("yard_fail_count") || "0");
+    let lockTimerInterval = null;
+
+    function unlockApp() {
+        document.getElementById("auth-overlay").style.display = "none";
+        setTimeout(() => { map.invalidateSize(); }, 100);
+    }
+
+    function setAuthLockedUI(remainingSec) {
+        const inputEl = document.getElementById("passcode-input");
+        const btnEl = document.getElementById("auth-submit-btn");
+        const errorEl = document.getElementById("auth-error");
+
+        if (remainingSec > 0) {
+            inputEl.disabled = true;
+            btnEl.disabled = true;
+            errorEl.textContent = `입력 횟수를 초과했습니다. ${remainingSec}초 후 다시 시도하세요.`;
+        } else {
+            inputEl.disabled = false;
+            btnEl.disabled = false;
+            inputEl.value = "";
+            errorEl.textContent = "";
+            inputEl.focus();
+        }
+    }
+
+    function startLockCountdown(lockUntilMs) {
+        if (lockTimerInterval) clearInterval(lockTimerInterval);
+
+        const tick = () => {
+            const now = Date.now();
+            const remainingSec = Math.ceil((lockUntilMs - now) / 1000);
+
+            if (remainingSec > 0) {
+                setAuthLockedUI(remainingSec);
+            } else {
+                clearInterval(lockTimerInterval);
+                lockTimerInterval = null;
+                failCount = 0;
+                sessionStorage.removeItem("yard_fail_count");
+                sessionStorage.removeItem("yard_lock_until");
+                setAuthLockedUI(0);
+            }
+        };
+
+        tick();
+        lockTimerInterval = setInterval(tick, 500);
+    }
+
+    async function checkPasscode() {
+        const savedLock = Number(sessionStorage.getItem("yard_lock_until") || "0");
+        if (savedLock > Date.now()) {
+            startLockCountdown(savedLock);
+            return;
+        }
+
+        const inputEl = document.getElementById("passcode-input");
+        const errorEl = document.getElementById("auth-error");
+        const inputVal = inputEl.value;
+        const inputHash = await sha256Hex(inputVal);
+
+        if (inputHash === EXPECTED_HASH) {
+            failCount = 0;
+            sessionStorage.removeItem("yard_fail_count");
+            sessionStorage.removeItem("yard_lock_until");
+            sessionStorage.setItem("yard_app_unlocked", "true");
+            errorEl.textContent = "";
+            unlockApp();
+        } else {
+            failCount += 1;
+            sessionStorage.setItem("yard_fail_count", String(failCount));
+            inputEl.value = "";
+
+            if (failCount >= MAX_ATTEMPTS) {
+                const lockUntilMs = Date.now() + LOCK_SECONDS * 1000;
+                sessionStorage.setItem("yard_lock_until", String(lockUntilMs));
+                startLockCountdown(lockUntilMs);
+            } else {
+                const left = MAX_ATTEMPTS - failCount;
+                errorEl.textContent = `비밀번호가 일치하지 않습니다. (${left}회 남음)`;
+                inputEl.focus();
+            }
+        }
+    }
+
+    // ==========================================
+    // 1. 도면 이미지 설정
+    // ==========================================
+    const IMG_WIDTH = 4000;
+    const IMG_HEIGHT = 1656;
+    const IMAGE_URL = "depot.png";
+
+    const map = L.map("map", {
         crs: L.CRS.Simple,
         minZoom: -2,
         maxZoom: 3,
         zoomControl: false
     });
 
-    // 이미지 경계 설정: [Y(위쪽이 높음), X(오른쪽이 높음)]
     const bounds = [[0, 0], [IMG_HEIGHT, IMG_WIDTH]];
     L.imageOverlay(IMAGE_URL, bounds).addTo(map);
     map.fitBounds(bounds);
 
+    // 이미 인증된 세션이거나 잠금 타이머가 진행 중인 상태 복원
+    if (sessionStorage.getItem("yard_app_unlocked") === "true") {
+        document.getElementById("auth-overlay").style.display = "none";
+    } else {
+        const savedLockUntil = Number(sessionStorage.getItem("yard_lock_until") || "0");
+        if (savedLockUntil > Date.now()) {
+            startLockCountdown(savedLockUntil);
+        }
+    }
+
     // ==========================================
-    // 2. GPS <-> 도면 픽셀 좌표 변환 설정 (현장 보정용)
+    // 2. GPS <-> 도면 픽셀 좌표 변환 설정
     // ==========================================
-    // 실제 기지의 기준점 2곳(좌측 하단 부근, 우측 상단 부근)의 위경도와 도면 X,Y를 입력하면 자동 비례 매핑됩니다.
-    // ※ 아래 위경도는 예시값(동부간선수로 인접 기지 기준)이므로 현장에서 2곳만 실측해 수정하시면 정확히 일치합니다.
     const CALIBRATION = {
         p1: { lat: 37.581175, lng: 126.796854, x: 1309,  y: 3944 },  // 기준점 1 
         p2: { lat: 37.576505, lng: 126.790174, x: 268, y: 1269 }  // 기준점 2 
@@ -143,13 +321,12 @@
         const lngRatio = (lng - CALIBRATION.p1.lng) / (CALIBRATION.p2.lng - CALIBRATION.p1.lng);
         const x = CALIBRATION.p1.x + lngRatio * (CALIBRATION.p2.x - CALIBRATION.p1.x);
         const y = CALIBRATION.p1.y + latRatio * (CALIBRATION.p2.y - CALIBRATION.p1.y);
-        return [y, x]; // Leaflet은 [Lat(Y), Lng(X)] 순서
+        return [y, x];
     }
 
     // ==========================================
-    // 3. 도면 내 타원 번호 좌표 데이터베이스 (샘플 + 로컬저장소 연동)
+    // 3. 도면 내 타원 번호 좌표 데이터베이스
     // ==========================================
-    // 초기 주요 분기기 샘플 좌표 (Y: 아래에서 위로, X: 왼쪽에서 오른쪽)
     const DEFAULT_POINTS = {
        "101":[727,29],"102":[693,165],"103":[714,278],"104":[693,275],"105":[714,577],"106":[714,811],"107":[731,815],"108":[729,946],"109":[746,1062],
        "110":[693,1107],"111":[731,1121],"112":[776,1181],"113":[759,1186],"114":[676,1236],"115":[753,1296],"116":[730,1246],"117":[693,1261],"118":[828,1323],"119":[797,1336],
@@ -162,7 +339,7 @@
     };
 
     // 브라우저 로컬 저장소에서 사용자가 추가/수정한 데이터 불러오기
-    let pointDB = JSON.parse(localStorage.getItem('yard_point_db')) || DEFAULT_POINTS;
+    let pointDB = JSON.parse(localStorage.getItem("yard_point_db")) || DEFAULT_POINTS;
 
     let targetMarker = null;
     let gpsMarker = null;
@@ -173,14 +350,14 @@
     // 4. 번호 검색 및 위치 표시 기능
     // ==========================================
     function searchPoint() {
-        const input = document.getElementById('target-input').value.trim().toUpperCase();
+        const input = document.getElementById("target-input").value.trim().toUpperCase();
         if (!input) return;
 
         if (pointDB[input]) {
             const coords = pointDB[input];
             showTargetMarker(input, coords);
         } else {
-            alert(`'${input}' 번호가 등록되어 있지 않습니다.\n[번호 등록] 버튼을 누른 뒤 도면의 해당 타원을 터치해 등록할 수 있습니다.`);
+            alert(`'${input}' 번호가 등록되어 있지 않습니다.\n[번호 등록] 버튼을 누른 뒤 도면을 터치해 등록할 수 있습니다.`);
         }
     }
 
@@ -188,7 +365,7 @@
         if (targetMarker) map.removeLayer(targetMarker);
 
         const targetIcon = L.divIcon({
-            className: 'custom-div-icon',
+            className: "custom-div-icon",
             html: `<div class="pulse-target"></div>`,
             iconSize: [24, 24],
             iconAnchor: [12, 12]
@@ -206,29 +383,29 @@
     // ==========================================
     function toggleEditMode() {
         isEditMode = !isEditMode;
-        const btn = document.getElementById('toggle-edit-btn');
-        const guide = document.getElementById('edit-guide');
+        const btn = document.getElementById("toggle-edit-btn");
+        const guide = document.getElementById("edit-guide");
         if (isEditMode) {
-            btn.classList.add('active');
-            btn.textContent = '등록 종료';
-            guide.style.display = 'block';
+            btn.classList.add("active");
+            btn.textContent = "등록 종료";
+            guide.style.display = "block";
         } else {
-            btn.classList.remove('active');
-            btn.textContent = '번호 등록';
-            guide.style.display = 'none';
+            btn.classList.remove("active");
+            btn.textContent = "번호 등록";
+            guide.style.display = "none";
         }
     }
 
-    map.on('click', function(e) {
+    map.on("click", function(e) {
         if (!isEditMode) return;
         const y = Math.round(e.latlng.lat);
         const x = Math.round(e.latlng.lng);
 
-        const num = prompt(`선택한 좌표 (X:${x}, Y:${y})에 등록할 타원 안의 숫자를 입력하세요:\n(예: 116A, 152)`);
+        const num = prompt(`선택한 좌표 (X:${x}, Y:${y})에 등록할 숫자를 입력하세요:\n(예: 116, 152)`);
         if (num && num.trim() !== "") {
             const cleanNum = num.trim().toUpperCase();
             pointDB[cleanNum] = [y, x];
-            localStorage.setItem('yard_point_db', JSON.stringify(pointDB));
+            localStorage.setItem("yard_point_db", JSON.stringify(pointDB));
             showTargetMarker(cleanNum, [y, x]);
             alert(`[${cleanNum}] 위치가 저장되었습니다.`);
         }
@@ -237,7 +414,7 @@
     // ==========================================
     // 6. 실시간 스마트폰 GPS 수신 및 도면 위 표시
     // ==========================================
-    const gpsStatusEl = document.getElementById('gps-status');
+    const gpsStatusEl = document.getElementById("gps-status");
 
     if ("geolocation" in navigator) {
         navigator.geolocation.watchPosition(
@@ -247,12 +424,12 @@
                 const acc = Math.round(pos.coords.accuracy);
 
                 gpsStatusEl.textContent = `GPS 수신 양호 (오차 ±${acc}m)`;
-                gpsStatusEl.style.color = '#28a745';
+                gpsStatusEl.style.color = "#28a745";
 
                 currentGpsXY = gpsToMapXY(lat, lng);
 
                 const gpsIcon = L.divIcon({
-                    className: 'custom-gps-icon',
+                    className: "custom-gps-icon",
                     html: `<div class="pulse-gps"></div>`,
                     iconSize: [18, 18],
                     iconAnchor: [9, 9]
@@ -267,7 +444,7 @@
             },
             (err) => {
                 gpsStatusEl.textContent = "GPS 신호 없음 (실외 또는 권한 확인)";
-                gpsStatusEl.style.color = '#dc3545';
+                gpsStatusEl.style.color = "#dc3545";
             },
             { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 }
         );
@@ -278,7 +455,6 @@
             alert("아직 GPS 위치가 수신되지 않았습니다.");
             return;
         }
-        // 도면 영역 밖(현장이 아닌 곳에서 테스트 중)일 경우 안내
         if (currentGpsXY[0] < 0 || currentGpsXY[0] > IMG_HEIGHT || currentGpsXY[1] < 0 || currentGpsXY[1] > IMG_WIDTH) {
             alert("현재 실제 GPS 위치가 기지 도면 영역 밖에 있습니다.\n(현장 적용 시 코드의 CALIBRATION 기준점 위경도를 실제 기지 좌표로 수정하세요.)");
         }
