@@ -407,6 +407,10 @@
     // ==========================================
     function searchPoint() {
         const input = document.getElementById("target-input").value.trim().toUpperCase();
+        
+        isTrackingGps = false; 
+        updateGpsButtonUI(); // 검색위치 덮어씌우기 방지
+        
         if (!input) return;
 
         if (pointDB[input]) {
@@ -465,12 +469,22 @@
             showTargetMarker(cleanNum, [y, x]);
             alert(`[${cleanNum}] 위치가 저장되었습니다.`);
         }
-    });
+    }); 
 
     // ==========================================
-    // 6. 실시간 스마트폰 GPS 수신 및 도면 위 표시
+    // 6. 실시간 스마트폰 GPS 수신 및 버튼 이후 추적
     // ==========================================
     const gpsStatusEl = document.getElementById("gps-status");
+    const gpsBtnEl = document.querySelector(".btn-gps");
+
+    let isTrackingGps = false;
+    let hasShownOutOfBoundsAlert = false;
+
+    function updateGpsButtonUI() {
+        if (!gpsBtnEl) return;
+        gpsBtnEl.textContent = isTrackingGps ? "추적 중" : "내 위치";
+        gpsBtnEl.style.background = isTrackingGps ? "#1967d2" : "#28a745";
+    }
 
     if ("geolocation" in navigator) {
         navigator.geolocation.watchPosition(
@@ -479,7 +493,9 @@
                 const lng = pos.coords.longitude;
                 const acc = Math.round(pos.coords.accuracy);
 
-                gpsStatusEl.textContent = `GPS 수신 양호 (오차 ±${acc}m)`;
+                gpsStatusEl.textContent = isTrackingGps
+                    ? `실시간 추적 중 (±${acc}m)`
+                    : `GPS 수신 양호 (오차 ±${acc}m)`;
                 gpsStatusEl.style.color = "#28a745";
 
                 currentGpsXY = gpsToMapXY(lat, lng);
@@ -497,6 +513,11 @@
                 } else {
                     gpsMarker.setLatLng(currentGpsXY);
                 }
+
+                // [내 위치] 버튼을 누른 이후부터 실시간으로 시점 추적
+                if (isTrackingGps) {
+                    map.panTo(currentGpsXY, { animate: true, duration: 0.4 });
+                }
             },
             (err) => {
                 gpsStatusEl.textContent = "GPS 신호 없음 (실외 또는 권한 확인)";
@@ -506,17 +527,44 @@
         );
     }
 
+    // 사용자가 지도를 직접 드래그하면 자동 시점 이동만 해제(GPS 수신은 유지)
+    map.on("dragstart", () => {
+        if (isTrackingGps) {
+            isTrackingGps = false;
+            updateGpsButtonUI();
+            if (currentGpsXY) {
+                gpsStatusEl.textContent = "GPS 수신 중 (수동 이동됨)";
+            }
+        }
+    });
+
     function moveToMyGps() {
         if (!currentGpsXY) {
             alert("아직 GPS 위치가 수신되지 않았습니다.");
             return;
         }
-        if (currentGpsXY[0] < 0 || currentGpsXY[0] > IMG_HEIGHT || currentGpsXY[1] < 0 || currentGpsXY[1] > IMG_WIDTH) {
-            alert("현재 실제 GPS 위치가 기지 도면 영역 밖에 있습니다.\n(현장 적용 시 코드의 CALIBRATION 기준점 위경도를 실제 기지 좌표로 수정하세요.)");
+
+        // 이미 추적 중일 때 다시 누르면 추적 중지
+        if (isTrackingGps) {
+            isTrackingGps = false;
+            updateGpsButtonUI();
+            gpsStatusEl.textContent = "GPS 추적 일시정지";
+            return;
         }
-        map.flyTo(currentGpsXY, 1.5);
+
+        isTrackingGps = true;
+        updateGpsButtonUI();
+
+        const [y, x] = currentGpsXY;
+        if ((y < 0 || y > 1656 || x < 0 || x > 4000) && !hasShownOutOfBoundsAlert) {
+            hasShownOutOfBoundsAlert = true;
+            alert("현재 실제 GPS 위치가 기지 도면 영역(X: 0~4000, Y: 0~1656) 밖에 있습니다.\nCALIBRATION 기준점 좌표를 확인하세요.");
+        }
+
+        map.flyTo(currentGpsXY, 1.5, { duration: 0.6 });
         if (gpsMarker) gpsMarker.openPopup();
     }
+    
 </script>
 </body>
 </html>
