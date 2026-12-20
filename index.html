@@ -252,8 +252,20 @@
         }
 
         const inputEl = document.getElementById("passcode-input");
+        const btnEl = document.getElementById("auth-submit-btn"); // 확인 버튼
         const errorEl = document.getElementById("auth-error");
         const inputVal = inputEl.value;
+
+        if (!inputVal) { // 빈 입력 방어
+            errorEl.textContent = "비밀번호를 입력하세요.";
+            inputEl.focus();
+            return;
+        }
+
+        btnEl.disabled = true; // 중복 제출 방지
+        inputEl.disabled = true; // 검증 중 입력 잠금
+        errorEl.textContent = "확인 중...";
+        
         const inputHash = await sha256Hex(inputVal);
 
         if (inputHash === EXPECTED_HASH) {
@@ -273,6 +285,9 @@
                 sessionStorage.setItem("yard_lock_until", String(lockUntilMs));
                 startLockCountdown(lockUntilMs);
             } else {
+                btnEl.disabled = false; // 버튼 재활성화
+                inputEl.disabled = false; // 입력창 재활성화
+                
                 const left = MAX_ATTEMPTS - failCount;
                 errorEl.textContent = `비밀번호가 일치하지 않습니다. (${left}회 남음)`;
                 inputEl.focus();
