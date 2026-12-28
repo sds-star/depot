@@ -133,14 +133,6 @@
             box-shadow: 0 0 12px #ff0000;
             animation: pulse 1.5s infinite;
         }
-        /* 그룹 멤버 표시용 파란색 마커 */
-        .pulse-group-member {
-            width: 20px; height: 20px;
-            border-radius: 50%;
-            background: rgba(0, 123, 255, 0.35);
-            border: 3px solid #007bff;
-            box-shadow: 0 0 10px rgba(0, 123, 255, 0.9);
-        }        
         .pulse-gps {
             width: 18px; height: 18px;
             border-radius: 50%;
@@ -430,125 +422,29 @@
     // 브라우저 로컬 저장소에서 사용자가 추가/수정한 데이터 불러오기
     let pointDB = JSON.parse(localStorage.getItem("yard_point_db")) || DEFAULT_POINTS;
 
-    // ==========================================
-    // 3-1. 그룹 정의 (그룹명: [멤버 번호 목록])
-    // ==========================================
-    const GROUP_MAP = {
-        "G1": ["101", "102", "103", "104", "105", "106", "107", "108", "109", "111", "112", "113", "118", "119"]
-        "G2": ["114", "120", "121", "122", "123", "129", "130", "131", "135", "136", "139", "140", "144", "145", "146", "147", "150", "153" ]
-        "G3": ["110", "115", "116", "117", "124", "125", "126", "128", "132", "133", "134", "141", "152", "158", "160", "161", "163", "165" ]
-        "G4": ["127", "137", "138", "142", "143", "148", "149", "151", "155", "156", "157", "159", "162", "164", "166", "167", "168"]
-    };
-  
     let targetMarker = null;
-    let groupMemberMarkers = []; // 파란색 그룹 멤버 마커들을 관리할 배열
     let gpsMarker = null;
     let currentGpsXY = null;
     let isEditMode = false;
 
-    // 기존 표시된 타겟/그룹 멤버 마커 정리
-    function clearTargetAndGroupMarkers() {
-        if (targetMarker) {
-            map.removeLayer(targetMarker);
-            targetMarker = null;
-        }
-        groupMemberMarkers.forEach(m => map.removeLayer(m));
-        groupMemberMarkers = [];
-    }
-
-    
     // ==========================================
     // 4. 번호 검색 및 위치 표시 기능
     // ==========================================
     function searchPoint() {
         const input = document.getElementById("target-input").value.trim().toUpperCase();
+        
+        isTrackingGps = false; 
+        updateGpsButtonUI(); // 검색위치 덮어씌우기 방지
+        
         if (!input) return;
 
-        // 검색 시 실시간 GPS 자동 추적 잠시 해제
-        if (typeof isTrackingGps !== "undefined" && isTrackingGps) {
-            isTrackingGps = false;
-            if (typeof updateGpsButtonUI === "function") updateGpsButtonUI();
-        }
-
-        const isGroup = Boolean(GROUP_MAP[input]);
-        const hasOwnPoint = Boolean(pointDB[input]);
-
-        // 그룹이 아닌 일반 번호 검색
-        if (!isGroup) {
-            if (hasOwnPoint) {
-                clearTargetAndGroupMarkers();
-                showTargetMarker(input, pointDB[input]);
-            } else {
-                alert(`'${input}' 번호가 등록되어 있지 않습니다.\n[번호 등록] 버튼을 누른 뒤 도면의 해당 타원을 터치해 등록할 수 있습니다.`);
-            }
-            return;
-        }
-
-        // 그룹(G1 등) 검색 처리
-        clearTargetAndGroupMarkers();
-        const boundsPoints = [];
-
-        // 1) 그룹 자체 포인트(G1)가 등록되어 있으면 빨간색 펄스로 표시
-        if (hasOwnPoint) {
-            const gCoords = pointDB[input];
-            const targetIcon = L.divIcon({
-                className: "custom-div-icon",
-                html: `<div class="pulse-target"></div>`,
-                iconSize: [24, 24],
-                iconAnchor: [12, 12]
-            });
-
-            targetMarker = L.marker(gCoords, { icon: targetIcon }).addTo(map)
-                .bindPopup(`<b>그룹 대표 위치: [ ${input} ]</b>`).openPopup();
-            boundsPoints.push(gCoords);
-        }
-
-        // 2) 그룹 멤버(101, 102, 103 등)들을 파란색으로 표시
-        const members = GROUP_MAP[input];
-        const missingMembers = [];
-
-        members.forEach(memberKey => {
-            const coords = pointDB[memberKey];
-            if (!coords) {
-                missingMembers.push(memberKey);
-                return;
-            }
-
-            const memberIcon = L.divIcon({
-                className: "custom-group-icon",
-                html: `<div class="pulse-group-member"></div>`,
-                iconSize: [20, 20],
-                iconAnchor: [10, 10]
-            });
-
-            const m = L.marker(coords, { icon: memberIcon }).addTo(map)
-                .bindPopup(`<b>${input} 멤버: [ ${memberKey} ]</b>`);
-            groupMemberMarkers.push(m);
-            boundsPoints.push(coords);
-        });
-
-        // 3) 표시된 마커가 하나도 없을 때 안내
-        if (boundsPoints.length === 0) {
-            alert(`'${input}' 그룹과 소속 멤버(${members.join(", ")})의 좌표가 등록되어 있지 않습니다.`);
-            return;
-        }
-
-        // 4) 화면 이동: 마커가 여러 개면 한눈에 들어오도록 자동 줌 조절
-        if (boundsPoints.length === 1) {
-            map.flyTo(boundsPoints[0], 1.5, { duration: 0.8 });
+        if (pointDB[input]) {
+            const coords = pointDB[input];
+            showTargetMarker(input, coords);
         } else {
-            map.flyToBounds(L.latLngBounds(boundsPoints), {
-                padding: [60, 60],
-                maxZoom: 1.5,
-                duration: 0.8
-            });
-        }
-
-        if (missingMembers.length > 0) {
-            console.log(`[${input}] 미등록 멤버:`, missingMembers.join(", "));
+            alert(`'${input}' 번호가 등록되어 있지 않습니다.\n[번호 등록] 버튼을 누른 뒤 도면을 터치해 등록할 수 있습니다.`);
         }
     }
-    
 
     function showTargetMarker(label, coords) {
         if (targetMarker) map.removeLayer(targetMarker);
@@ -563,6 +459,7 @@
         targetMarker = L.marker(coords, { icon: targetIcon }).addTo(map)
             .bindPopup(`<b>지정 위치: [ ${label} ]</b>`).openPopup();
 
+        // 해당 위치로 부드럽게 확대 이동
         map.flyTo(coords, 1.5, { duration: 0.8 });
     }
 
